@@ -8,10 +8,13 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
 	"github.com/google/go-cmp/cmp"
@@ -32,6 +35,7 @@ import (
 
 	"github.com/upbound/provider-opentofu/apis/cluster/v1beta1"
 	"github.com/upbound/provider-opentofu/internal/clients"
+	"github.com/upbound/provider-opentofu/internal/gitcred"
 	"github.com/upbound/provider-opentofu/internal/opentofu"
 )
 
@@ -2129,5 +2133,83 @@ func TestWorkspaceDir(t *testing.T) {
 				t.Errorf("workspaceDir(...): -want, +got:\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestConnectGitCredDirPerWorkspace(t *testing.T) {
+	t.Setenv(gitcred.EnvVar, "")
+	os.Unsetenv(gitcred.EnvVar)
+
+	var mu sync.Mutex
+	got := map[string][]string{}
+	c := &connector{
+		kube: &test.MockClient{
+			MockGet: func(_ context.Context, key client.ObjectKey, obj client.Object) error {
+				if pc, ok := obj.(*v1beta1.ProviderConfig); ok && key.Name == "with-git" {
+					pc.Spec.Credentials = []v1beta1.ProviderCredentials{{Filename: gitCredentialsFilename, Source: xpv2.CredentialsSourceNone}}
+				}
+				return nil
+			},
+		},
+		usage:  clients.LegacyTrackerFn(func(_ context.Context, _ resource.LegacyManaged) error { return nil }),
+		logger: logging.NewNopLogger(),
+		fs:     afero.Afero{Fs: afero.NewMemMapFs()},
+		tofu: func(dir string, _ bool, _ bool, _ logging.Logger, envs ...string) tofuclient {
+			mu.Lock()
+			got[filepath.Base(dir)] = envs
+			mu.Unlock()
+			return &MockTofu{
+				MockInit:      func(_ context.Context, _ ...opentofu.InitOption) error { return nil },
+				MockWorkspace: func(_ context.Context, _ string) error { return nil },
+			}
+		},
+	}
+
+	// Another controller pulling a module sets GIT_CRED_DIR in the process
+	// while these Workspaces connect.
+	stop := make(chan struct{})
+	var other sync.WaitGroup
+	other.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = gitcred.WithDir("/tmp/tofu/other-controller", func() error { time.Sleep(time.Millisecond); return nil })
+			}
+		}
+	})
+
+	want := map[string][]string{}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		uid, pc := fmt.Sprintf("ws-%d", i), "without-git"
+		want[uid] = []string{"GIT_CRED_DIR="}
+		if i%2 == 0 {
+			pc = "with-git"
+			want[uid] = []string{"GIT_CRED_DIR=" + filepath.Join("/tmp", tfDir, uid)}
+		}
+		ws := &v1beta1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid)},
+			Spec: v1beta1.WorkspaceSpec{
+				ClusterManagedResourceSpec: xpv2.ClusterManagedResourceSpec{ProviderConfigReference: &xpv2.Reference{Name: pc}},
+				ForProvider:                v1beta1.WorkspaceParameters{Module: "// inline", Source: v1beta1.ModuleSourceInline},
+			},
+		}
+		wg.Go(func() {
+			if _, err := c.Connect(context.Background(), ws); err != nil {
+				t.Errorf("Connect(%s): %v", uid, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(stop)
+	other.Wait()
+
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("envs passed to tofu: -want, +got:\n%s", diff)
+	}
+	if v, set := os.LookupEnv(gitcred.EnvVar); set {
+		t.Errorf("%s still set after Connect: %q", gitcred.EnvVar, v)
 	}
 }

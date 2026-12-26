@@ -39,6 +39,7 @@ import (
 	"github.com/upbound/provider-opentofu/apis/namespaced/v1beta1"
 	"github.com/upbound/provider-opentofu/internal/clients"
 	"github.com/upbound/provider-opentofu/internal/features"
+	"github.com/upbound/provider-opentofu/internal/gitcred"
 	"github.com/upbound/provider-opentofu/internal/opentofu"
 )
 
@@ -50,7 +51,6 @@ const (
 
 	errMkdir           = "cannot make tofu configuration directory"
 	errRemoteModule    = "cannot get remote tofu module"
-	errSetGitCredDir   = "cannot set GIT_CRED_DIR environment variable"
 	errWriteCreds      = "cannot write tofu credentials"
 	errWriteGitCreds   = "cannot write .git-credentials to /tmp dir"
 	errWriteConfig     = "cannot write tofu configuration " + tfConfig
@@ -200,6 +200,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (managed.E
 	}
 
 	// Make git credentials available to inline and remote sources
+	var gitCredDir string
 	for _, cd := range pc.Spec.Credentials {
 		if cd.Filename != gitCredentialsFilename {
 			continue
@@ -210,15 +211,9 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (managed.E
 		}
 		// NOTE(bobh66): Put the git credentials file in /tmp/tofu/<UUID> so it doesn't get removed or overwritten
 		// by the remote module source case
-		gitCredDir := filepath.Clean(filepath.Join("/tmp", dir))
+		gitCredDir = filepath.Clean(filepath.Join("/tmp", dir))
 		if err = c.fs.MkdirAll(gitCredDir, 0700); err != nil {
 			return nil, errors.Wrap(err, errWriteGitCreds)
-		}
-
-		// NOTE(ytsarev): Make go-getter pick up .git-credentials, see /.gitconfig in the container image
-		err = os.Setenv("GIT_CRED_DIR", gitCredDir)
-		if err != nil {
-			return nil, errors.Wrap(err, errSetGitCredDir)
 		}
 		p := filepath.Clean(filepath.Join(gitCredDir, filepath.Base(cd.Filename)))
 		if err := c.fs.WriteFile(p, data, 0600); err != nil {
@@ -279,7 +274,8 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (managed.E
 				Pwd:  dir,
 				Mode: getter.ClientModeDir,
 			}
-			err := gc.Get()
+			// NOTE(ytsarev): Make go-getter pick up .git-credentials, see /.gitconfig in the container image.
+			err := gitcred.WithDir(gitCredDir, gc.Get)
 			if err != nil {
 				return nil, errors.Wrap(err, errRemoteModule)
 			}
@@ -329,8 +325,13 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (managed.E
 		*pc.Spec.PluginCache = true
 	}
 
-	envs := make([]string, len(cr.Spec.ForProvider.Env))
-	for idx, env := range cr.Spec.ForProvider.Env {
+	// tofu init reads the git credentials through the same helper. Pass the
+	// directory, empty when there is none, so tofu does not use a value set
+	// by another Workspace during its pull. Env entries from the Workspace
+	// come later and still take precedence.
+	envs := make([]string, 1, len(cr.Spec.ForProvider.Env)+1)
+	envs[0] = gitcred.Env(gitCredDir)
+	for _, env := range cr.Spec.ForProvider.Env {
 		runtimeVal := env.Value
 		if runtimeVal == "" {
 			switch {
@@ -359,7 +360,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (managed.E
 				runtimeVal = string(secretBytes)
 			}
 		}
-		envs[idx] = strings.Join([]string{env.Name, runtimeVal}, "=")
+		envs = append(envs, strings.Join([]string{env.Name, runtimeVal}, "="))
 	}
 
 	tofu := c.tofu(dir, *pc.Spec.PluginCache, cr.Spec.ForProvider.EnableTofuCLILogging, l, envs...)
